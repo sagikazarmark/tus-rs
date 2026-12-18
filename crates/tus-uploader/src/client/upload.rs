@@ -890,7 +890,7 @@ where
 
         while remaining > 0 {
             let chunk_len = remaining.min(self.max_chunk_size as u64) as usize;
-            let chunk = source.read_chunk(sent, chunk_len).await?;
+            let chunk = Self::read_source_exact(source, sent, chunk_len as u64).await?;
             if chunk.is_empty() {
                 return Err(Error::OffsetBeyondSource {
                     offset: sent,
@@ -976,6 +976,44 @@ mod tests {
             other => panic!("expected byte body, got {other:?}"),
         };
         assert_eq!(body, b"hello");
+    }
+
+    #[async_test]
+    async fn resume_with_exact_chunk_size() {
+        let transport = MockTransport::default();
+
+        {
+            let responses = &mut *transport.responses.lock().unwrap();
+            responses.push_back(Ok(mock_head_response(0, 10)));
+            responses.push_back(Ok(mock_patch_response(8)));
+            responses.push_back(Ok(mock_patch_response(10)));
+        }
+
+        let source = ShortReadSource {
+            bytes: b"abcdefghij".to_vec(),
+            max_read: 2,
+        };
+
+        let client = Client::with_transport(endpoint_url(), transport.clone())
+            .with_max_chunk_size(8);
+
+        let upload = client
+            .resume_at(&upload_url("upload-1"), source)
+            .await
+            .unwrap();
+
+        assert_eq!(upload.offset, 10);
+
+        let requests = transport.requests.lock().unwrap();
+
+        let patches: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method() == Method::PATCH)
+            .collect();
+
+        assert_eq!(patches.len(), 2);
+        assert_eq!(body_bytes(patches[0].body()).as_slice(), b"abcdefgh");
+        assert_eq!(body_bytes(patches[1].body()).as_slice(), b"ij");
     }
 
     #[async_test]
